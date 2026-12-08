@@ -1,12 +1,16 @@
 const process = require('process')
 const fs = require('fs')
 const os = require('os')
-const isCli = process.argv[1]?.slice(-6) === 'cli.js' // argv[1] is undefined in the repl and under node -e, where there is no script path
+const path = require('path')
 const Logger = require('roosevelt-logger')
 const configFinder = require('./lib/configFinder')
 const resolvePath = require('./lib/resolvePath')
 const queryParser = require('./lib/queryParser')
 const loadDriver = require('./lib/loadDriver')
+const checkConfig = require('./lib/checkConfig')
+
+// whether this process is this package's own cli.js, as opposed to an app that happens to have a script of the same name, which must get an app's defaults: queries that bind their params and throw when they fail, and no guessing of credentials outside development. require.main is undefined in the repl, under node -e, and when the entry point is an es module, none of which is the cli
+const isCli = require.main?.filename === path.join(__dirname, 'cli.js')
 
 async function multiDb (params) {
   const logger = new Logger()
@@ -21,7 +25,10 @@ async function multiDb (params) {
     if (config.loggerConfig.warn === false) logger.warn = function () {}
     if (config.loggerConfig.error === false) logger.error = function () {}
     if (config.loggerConfig.verbose === false) logger.verbose = function () {}
+    if (config.loggerConfig.verbose === true) logger.verbose = (...args) => logger.info(...args) // verbose logging is off by default in roosevelt-logger, so turning it on means sending it somewhere that is on
   }
+
+  checkConfig(config, Object.keys(multiDb.drivers))
 
   // attempt to load all the db drivers
   //
@@ -302,22 +309,14 @@ async function multiDb (params) {
   }
   db.sqlite.query = async (query, params) => runQuery(engines.sqlite, query, params, async () => {
     if (isCli) return await db.sqlite.db.exec(query)
-    let result
-    if (!query.trim().toLowerCase().startsWith('select')) {
-      if (isTransaction(query, params)) {
-        // it's an array of objects or an array of arrays, so perform a transaction. the params are passed through untouched because sqlite binds named parameters such as @name from the object itself
-        const transaction = await db.sqlite.db.prepare(query)
-        const transactionRunner = await db.sqlite.db.transaction((paramsArray) => {
-          for (const param of paramsArray) transaction.run(param)
-        })
-        result = transactionRunner(params)
-      } else {
-        result = await db.sqlite.db.prepare(query).run(params || [])
-      }
-    } else {
-      result = await db.sqlite.db.prepare(query).all(params || [])
+    const statement = db.sqlite.db.prepare(query)
+    // sqlite says whether a statement returns rows, which covers what a look at its first word would miss, such as with ... select, pragma, explain, and insert ... returning
+    if (statement.reader) return { rows: statement.all(params || []) }
+    if (isTransaction(query, params)) {
+      // it's an array of objects or an array of arrays, so perform a transaction. the params are passed through untouched because sqlite binds named parameters such as @name from the object itself
+      return { rows: db.sqlite.db.transaction(paramsArray => { for (const param of paramsArray) statement.run(param) })(params) }
     }
-    return { rows: result }
+    return { rows: statement.run(params || []) }
   })
 
   // expose each loaded driver module, as documented, so callers can reach the underlying library directly. an entry that is still a string never loaded, so it is left undefined rather than handing back a package name
@@ -418,7 +417,12 @@ async function multiDb (params) {
       const sqlite = db.sqlite.db
       sqlite.exec('BEGIN')
       try {
-        const result = await work({ query: async (query, params) => ({ rows: query.trim().toLowerCase().startsWith('select') ? sqlite.prepare(query).all(params || []) : sqlite.prepare(query).run(params || []) }) })
+        const result = await work({
+          query: async (query, params) => {
+            const statement = sqlite.prepare(query)
+            return { rows: statement.reader ? statement.all(params || []) : statement.run(params || []) }
+          }
+        })
         sqlite.exec('COMMIT')
         return result
       } catch (e) {

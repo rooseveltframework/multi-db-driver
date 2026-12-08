@@ -11,6 +11,7 @@ const process = require('process')
 const yesno = require('yesno')
 const Logger = require('roosevelt-logger')
 const configFinder = require('./lib/configFinder')
+const checkConfig = require('./lib/checkConfig')
 const multiDb = require('./multi-db-driver')
 
 const logger = new Logger()
@@ -29,14 +30,15 @@ const emoji = { mariadb: '🦭', mysql: '🐬', postgres: '🐘', pglite: '🐘'
 const tools = { mariadb: 'mysqldump', mysql: 'mysqldump', postgres: 'pg_dump', sqlite: 'sqlite3' }
 
 async function init () {
-  const config = await configFinder(logger)
-  const engine = config.default
-  const { user, database } = config[engine].config
-  const serverless = engine === 'pglite' || engine === 'sqlite'
-  const ask = async question => skipPrompts || yesno({ question: `\nThis script will:\n${question}\nProceed? 🤔` })
-
   let setup
   try {
+    const config = await configFinder(logger)
+    checkConfig(config, Object.keys(multiDb.drivers)) // reported below, rather than as a type error from reading a section of the config that is not there
+    const engine = config.default
+    const { user, database } = config[engine].config
+    const serverless = engine === 'pglite' || engine === 'sqlite'
+    const ask = async question => skipPrompts || yesno({ question: `\nThis script will:\n${question}\nProceed? 🤔` })
+
     setup = await multiDb.setup(Object.keys(loggerConfig).length ? { loggerConfig } : undefined)
     if (flag('--create')) {
       const schema = config[engine].schema
@@ -66,7 +68,7 @@ async function init () {
       try {
         await setup.dump(file, { schemaOnly })
       } catch (e) {
-        if (tools[engine]) logger.error(emoji[engine], `Please make sure the ${tools[engine]} command is in your PATH.`)
+        if (tools[engine] && e.notFound) logger.error(emoji[engine], `Please make sure the ${tools[engine]} command is in your PATH.`) // rather than for a dump that failed for another reason, such as a folder that is not there
         throw e
       }
       logger.log('✅', `${database}'s schema${schemaOnly ? '' : ' and data'} dumped successfully to ${file}.`)

@@ -829,10 +829,150 @@ describe('Setup', function () {
     }
   })
 
+  it('should create a PGlite database, and load into it, from a script rather than the cli', async function () {
+    const database = path.join(scratch, 'setup-pglite')
+    const schema = path.join(scratch, 'pglite-schema.sql')
+    fs.writeFileSync(schema, 'create table setup_rows (id integer); insert into setup_rows values (1);')
+    const settings = { mergeConfig: false, default: 'pglite', pglite: { config: { database } }, loggerConfig: { log: false } }
+    const setup = await multiDb.setup(settings)
+    try {
+      await setup.dropDatabase()
+      await setup.createDatabase()
+      assert.equal(await setup.databaseOwner(), true)
+      await setup.load(schema)
+      const app = await multiDb(settings)
+      assert.deepEqual((await app.query('select id from setup_rows')).rows, [{ id: 1 }])
+      await app.endConnection()
+    } finally {
+      await setup.dropDatabase()
+      await setup.close()
+    }
+  })
+
+  it('should say to create a PGlite database first when loading into one that is not there', async function () {
+    const setup = await multiDb.setup({ mergeConfig: false, default: 'pglite', pglite: { config: { database: path.join(scratch, 'no-such-pglite') } }, loggerConfig: { log: false, error: false } })
+    const schema = path.join(scratch, 'unused-schema.sql')
+    fs.writeFileSync(schema, 'select 1;')
+    try {
+      await assert.rejects(setup.load(schema), /Create it first/)
+    } finally {
+      await setup.close()
+    }
+  })
+
+  it('should refuse to dump a SQLite database into a folder that is not there, without crashing the process', async function () {
+    const database = path.join(scratch, 'dump-target.sqlite')
+    const setup = await multiDb.setup({ mergeConfig: false, default: 'sqlite', sqlite: { config: { database } }, loggerConfig: { log: false } })
+    try {
+      await setup.createDatabase()
+      await assert.rejects(setup.dump(path.join(scratch, 'no-such-folder', 'dump.sql')), /no folder/)
+      assert.equal(fs.existsSync(path.join(scratch, 'no-such-folder')), false)
+    } finally {
+      await setup.dropDatabase()
+      await setup.close()
+    }
+  })
+
+  it('should leave the previous dump as it was when a dump fails', async function () {
+    const database = path.join(scratch, 'dump-keep.sqlite')
+    const dump = path.join(scratch, 'kept.sql')
+    fs.writeFileSync(dump, 'the previous dump')
+    const setup = await multiDb.setup({ mergeConfig: false, default: 'sqlite', sqlite: { config: { database } }, loggerConfig: { log: false } })
+    const pathEnv = process.env.PATH
+    try {
+      await setup.createDatabase()
+      process.env.PATH = path.join(scratch, 'empty-path') // sqlite3 cannot be found, so the dump fails
+      await assert.rejects(setup.dump(dump), /not found on the path/)
+      assert.equal(fs.readFileSync(dump, 'utf8'), 'the previous dump')
+      assert.deepEqual(fs.readdirSync(scratch).filter(name => name.endsWith('.tmp')), []) // nothing left behind
+    } finally {
+      process.env.PATH = pathEnv
+      await setup.dropDatabase()
+      await setup.close()
+    }
+  })
+
   it('should try unix sockets first when guessing postgresql credentials, at the port the app\'s server is at', function () {
     const sockets = multiDb.defaultCredentials.postgres.filter(guess => guess.host.startsWith('/'))
     for (const guess of sockets) assert.ok(['/var/run/postgresql', '/tmp'].includes(guess.host))
     if (sockets.length) assert.equal(multiDb.defaultCredentials.postgres.indexOf(sockets[0]), 0)
+  })
+})
+
+// behavior that needs no server: sqlite and pglite run in process, and a bad config is refused before anything connects
+describe('Without a server', function () {
+  const scratch = path.join(__dirname, 'standalone-scratch')
+  const quiet = { log: false, warn: false }
+
+  before(() => fs.mkdirSync(scratch, { recursive: true }))
+  after(() => fs.rmSync(scratch, { recursive: true, force: true }))
+
+  it('should treat an app script named cli.js as an app rather than as multi-db-driver\'s own cli', async function () {
+    const database = path.join(scratch, 'app-cli.sqlite')
+    fs.writeFileSync(database, '')
+    const script = path.join(scratch, 'cli.js')
+    fs.writeFileSync(script, `
+      const multiDb = require(${JSON.stringify(path.join(__dirname, '../multi-db-driver'))})
+      ;(async () => {
+        const db = await multiDb({ mergeConfig: false, default: 'sqlite', sqlite: { config: { database: ${JSON.stringify(database)} } }, loggerConfig: { log: false } })
+        await db.query('create table t (a integer)')
+        await db.query('insert into t values (?)', [42])
+        const { rows } = await db.query('select a from t where a = ?', [42])
+        let threw = false
+        try { await db.query('select * from no_such_table') } catch { threw = true }
+        await db.endConnection()
+        console.log(JSON.stringify({ rows, threw }))
+      })()
+    `)
+    const run = spawnSync('node', [script], plainOutput)
+    assert.deepEqual(JSON.parse(run.stdout.toString()), { rows: [{ a: 42 }], threw: true })
+  })
+
+  it('should return rows from SQLite statements that return them, whatever their first word', async function () {
+    const database = path.join(scratch, 'reader.sqlite')
+    fs.writeFileSync(database, '')
+    const db = await multiDb({ mergeConfig: false, default: 'sqlite', sqlite: { config: { database } }, loggerConfig: quiet })
+    try {
+      await db.query('create table t (a integer)')
+      assert.deepEqual((await db.query('insert into t values (?) returning a', [1])).rows, [{ a: 1 }])
+      assert.deepEqual((await db.query('with x as (select a from t) select a from x')).rows, [{ a: 1 }])
+      assert.deepEqual((await db.query('  SELECT a from t')).rows, [{ a: 1 }])
+      const inTransaction = await db.transaction(async tx => (await tx.query('with x as (select a from t) select a from x')).rows)
+      assert.deepEqual(inTransaction, [{ a: 1 }])
+      assert.equal((await db.query('insert into t values (?)', [2])).rows.changes, 1) // a statement that returns nothing still reports what it changed
+    } finally {
+      await db.endConnection()
+    }
+  })
+
+  it('should refuse a config whose default is not a supported engine, or has no section of its own', async function () {
+    await assert.rejects(multiDb({ mergeConfig: false, default: 'postgresql', loggerConfig: quiet }), /default must be one of/)
+    await assert.rejects(multiDb({ mergeConfig: false, default: 'pglite', loggerConfig: quiet }), /no pglite section/)
+    await assert.rejects(multiDb.setup({ mergeConfig: false, default: 'sqlite', loggerConfig: quiet }), /no sqlite section/)
+  })
+
+  it('should log verbose messages when loggerConfig turns verbose on', function () {
+    const database = path.join(scratch, 'verbose.sqlite')
+    fs.writeFileSync(database, '')
+    const script = `
+      const multiDb = require(${JSON.stringify(path.join(__dirname, '../multi-db-driver'))})
+      multiDb.drivers.mariadb = 'no-such-driver-package'
+      multiDb({ mergeConfig: false, default: 'sqlite', sqlite: { config: { database: ${JSON.stringify(database)} } }, loggerConfig: { verbose: VERBOSE } }).then(db => db.endConnection())
+    `
+    const on = spawnSync('node', ['-e', script.replace('VERBOSE', 'true')], plainOutput)
+    const off = spawnSync('node', ['-e', script.replace('VERBOSE', 'false')], plainOutput)
+    assert.match(on.stdout.toString(), /no-such-driver-package could not be loaded/)
+    assert.doesNotMatch(off.stdout.toString(), /could not be loaded/)
+  })
+
+  it('should create a PGlite database with the --create CLI script when the config has no schema', async function () {
+    const database = path.join(scratch, 'cli-pglite')
+    const configFile = path.join(scratch, 'pglite-no-schema.json')
+    fs.writeFileSync(configFile, JSON.stringify({ mergeConfig: false, default: 'pglite', pglite: { config: { database } } }))
+    const runCli = require(path.join(__dirname, './util/runCli.js'))
+    const result = await runCli(['--create'], { env: { MULTI_DB_DRIVER_CONFIG_LOCATION: configFile } })
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(fs.existsSync(database), true)
   })
 })
 
