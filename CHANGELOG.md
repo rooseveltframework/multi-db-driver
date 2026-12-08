@@ -1,3 +1,14 @@
+## 2.1.1
+
+- Fixed a bug that caused an app whose entry script is named `cli.js` to be treated as Multi-DB Driver's own CLI, which made SQLite and PGlite queries ignore their params and return no rows, made failed queries resolve to `{ error }` rather than throw, and turned on `guessCredentials` outside development.
+- Fixed SQLite queries such as `WITH ... SELECT`, `PRAGMA`, `EXPLAIN`, and `INSERT ... RETURNING` returning what they changed rather than their rows. Whether a statement returns rows is now asked of SQLite rather than guessed from whether it starts with `select`.
+- Fixed `cli.js --create` and `setup.createDatabase()` creating nothing for PGlite, while reporting success, unless the config had a `schema`. `setup.load()` into a PGlite or SQLite database that is not there now says to create it first.
+- Fixed `setup.dump()` and `cli.js --dump-schema` and `--dump-data` crashing the process when dumping a SQLite database into a folder that is not there, and resolving before the file was written in full. Every engine now refuses a folder that is not there with a clear error.
+- Fixed a dump that fails overwriting the previous one. Every engine now writes its dump in full before putting it in place.
+- Fixed `loggerConfig.verbose: true` and the CLI's `--enable-verbose` flag doing nothing.
+- Changed a config whose `default` is not a supported engine, or that has no section for it, to throw a clear error rather than a type error from deep inside the module.
+- Updated dependencies.
+
 ## 2.1.0
 
 - Added `multiDb.setup(params)`, which does what the CLI scripts do, from a script of your own: creating and dropping the user and the database, loading SQL into it, and dumping it out. Each step is safe to run again. See [setting up a database from a script](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#setting-up-a-database-from-a-script).
