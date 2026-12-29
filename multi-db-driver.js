@@ -4,6 +4,7 @@ const checkForTypos = require('./lib/checkForTypos')
 const configFinder = require('./lib/configFinder')
 const createLogger = require('./lib/createLogger')
 const loadDriver = require('./lib/loadDriver')
+const migrations = require('./lib/migrations')
 const queryParser = require('./lib/queryParser')
 const resolvePath = require('./lib/resolvePath')
 
@@ -142,38 +143,44 @@ async function multiDb (params) {
     return { rows: results.filter(Array.isArray).flat() }
   }
 
-  // calls work with a connection in a transaction, which is committed once work resolves or rolled back if it throws
-  async function transact (name, work) {
-    if (name === 'pglite') return connections.pglite.transaction(work)
-    const { run } = engines[name]
-    const connection = name === 'sqlite' ? connections.sqlite : await checkOut(connections[name])
+  // calls work with one connection, which nothing else uses until it is done. pglite and sqlite only have the one, so other queries can use it too
+  async function reserve (name, work) {
+    if (name === 'pglite' || name === 'sqlite') return work(connections[name])
+    const connection = await checkOut(connections[name])
     const ignore = () => {}
     connection.on?.('error', ignore) // a connection that drops between queries emits an error, which would crash the process if nothing were listening. the next query on it throws
     try {
-      await run(connection, 'BEGIN')
-      try {
-        const result = await work(connection)
-        await run(connection, 'COMMIT')
-        return result
-      } catch (e) {
-        await run(connection, 'ROLLBACK').catch(ignore) // the first error is the one worth reporting
-        throw e
-      }
+      return await work(connection)
     } finally {
       connection.off?.('error', ignore)
       await connection.release?.()
     }
   }
 
+  // calls work with a connection in a transaction, which is committed once work resolves or rolled back if it throws
+  async function transact (name, connection, work, begin = 'BEGIN') {
+    if (name === 'pglite') return connection.transaction(work)
+    const { run } = engines[name]
+    await run(connection, begin)
+    try {
+      const result = await work(connection)
+      await run(connection, 'COMMIT')
+      return result
+    } catch (e) {
+      await run(connection, 'ROLLBACK').catch(() => {}) // the first error is the one worth reporting
+      throw e
+    }
+  }
+
   // does work that queries an engine. if it fails, its error is thrown, or is logged and returned when throwOnError is off
-  async function attempt (name, work, details) {
+  async function attempt (name, kind, work, details) {
     const { emoji, label } = engines[name]
     try {
       if (failures[name]) throw new Error(`Cannot query ${label}: ${failures[name]}`)
       return await work()
     } catch (error) {
       if (throwOnError) throw error
-      logger.error(emoji, `${label} ${details ? 'query' : 'transaction'} error...`)
+      logger.error(emoji, `${label} ${kind} error...`)
       if (details) {
         logger.error('Query attempted: ', details.query)
         logger.error('Params supplied: ', details.params)
@@ -185,10 +192,10 @@ async function multiDb (params) {
 
   for (const [name, { emoji, label, exposeAs, open }] of Object.entries(engines)) {
     db[name] = {
-      query: (query, params, skipRewrite) => attempt(name, () => {
+      query: (query, params, skipRewrite) => attempt(name, 'query', () => {
         const sql = toSql(name, query, skipRewrite)
         const work = connection => runOn(connection, name, sql, params)
-        return name !== 'sqlite' && areRows(sql, params) ? transact(name, work) : work(connections[name])
+        return name !== 'sqlite' && areRows(sql, params) ? reserve(name, connection => transact(name, connection, work)) : work(connections[name])
       }, { query, params })
     }
 
@@ -246,9 +253,22 @@ async function multiDb (params) {
     return typeof postprocess === 'function' ? postprocess(defaultDb, result) : result
   }
 
-  // runs several queries on the default database as one transaction, by calling work with a tx whose query method runs each of them. a query that fails in it always throws, which rolls it back
-  db.transaction = work => attempt(defaultDb, () => transact(defaultDb, connection => work({
-    query: async (query, params, skipRewrite) => runOn(connection, defaultDb, toSql(defaultDb, query, skipRewrite), params)
+  // makes a function that runs queries on one connection to the default database, such as those in a transaction. one that fails always throws
+  const queryOn = connection => async (query, params, skipRewrite) => runOn(connection, defaultDb, toSql(defaultDb, query, skipRewrite), params)
+
+  // runs several queries on the default database as one transaction, by calling work with a tx whose query method runs each of them. a query that fails in it rolls it back
+  db.transaction = work => attempt(defaultDb, 'transaction', () => reserve(defaultDb, connection => transact(defaultDb, connection, tx => work({ query: queryOn(tx) }))))
+
+  // says which migrations are in the config's folder of them, and which of those the default database has had
+  db.migrationStatus = () => attempt(defaultDb, 'migration', () => migrations.status(queryOn(connections[defaultDb]), config[defaultDb].migrations))
+
+  // runs each migration that the default database has not had yet, and returns them. log is called with each line that says what they are doing
+  db.migrate = ({ log = message => logger.log(engines[defaultDb].emoji, message) } = {}) => attempt(defaultDb, 'migration', () => reserve(defaultDb, connection => migrations.run({
+    engine: defaultDb,
+    folder: config[defaultDb].migrations,
+    log,
+    query: queryOn(connection),
+    transact: work => transact(defaultDb, connection, tx => work(queryOn(tx)), defaultDb === 'sqlite' ? 'BEGIN IMMEDIATE' : undefined) // sqlite waits for another process to finish its own when this starts, rather than failing when it first writes
   })))
 
   db.testConnection = async () => {
@@ -351,6 +371,8 @@ const sharedConnection = async () => {
 
 multiDb.query = async (...args) => (await sharedConnection()).query(...args)
 multiDb.transaction = async work => (await sharedConnection()).transaction(work)
+multiDb.migrationStatus = async () => (await sharedConnection()).migrationStatus()
+multiDb.migrate = async options => (await sharedConnection()).migrate(options)
 multiDb.endConnection = async () => (await shared?.catch(() => {}))?.endConnection() // one that failed to connect has nothing to end
 
 module.exports = multiDb

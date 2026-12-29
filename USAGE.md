@@ -51,7 +51,7 @@ async function findUser (name) {
 }
 ```
 
-`db.query()` and `db.transaction()` work as described below, and `db.endConnection()` closes the connection, such as when your app exits.
+`db.query()`, `db.transaction()`, `db.migrate()`, and `db.migrationStatus()` work as described below, and `db.endConnection()` closes the connection, such as when your app exits.
 
 - `connect()` takes the same config as above and returns the same kind of `db` object, for when you need something else from it, such as `db.postgres.pool`. It throws if it cannot connect, so that your app does not start without its database.
 - A query made while it is still connecting waits for it. A query made before you call `connect()` throws.
@@ -172,11 +172,13 @@ This module also comes with a `cli.js` file to automate common database setup an
 
 The `cli.js` file supports the following commands:
 
-- `cli.js --create`: Creates the user and database specified in your config, dropping them first, then runs your config's `schema` against it, if it has one.
+- `cli.js --create`: Creates the user and database specified in your config, dropping them first, then runs your config's `schema` against it, if it has one, and your config's `migrations`, if it has any.
 - `cli.js --destroy`: Drops the user and database specified in your config.
-- `cli.js --file file.sql`: Executes the SQL statements in the specified SQL file against your database, as the regular user. A PostgreSQL, MySQL, or MariaDB file is loaded with `psql` or `mysql` when they are in your PATH, which can load what only they can, such as the `COPY ... FROM stdin` that `pg_dump` writes, and is run through the driver otherwise.
+- `cli.js --migrate`: Runs each of your [migrations](#migrations) that your database has not had yet, as the regular user.
+- `cli.js --migration-status`: Lists your migrations and says which of them your database has had.
+- `cli.js --file file.sql`: Executes the SQL statements in the specified SQL file against your database, as the regular user. A PostgreSQL, MySQL, or MariaDB file is loaded with `psql` or `mysql` when they are in your PATH, which can load what only they can, such as the `COPY ... FROM stdin` that `pg_dump` writes, and is run through the driver otherwise. A PostgreSQL or PGlite file runs in one transaction, so if one of its statements fails, none of it is loaded.
 - `cli.js --dump-schema path/to/schema.sql`: Dumps the connected database's schema to specified SQL file path. The folder has to exist already.
-- `cli.js --dump-data path/to/schema.sql`: Dumps the connected database's schema and data to specified SQL file path. The folder has to exist already. A PostgreSQL dump leaves out the `\restrict` lines that `pg_dump` 17.6 and newer write, so that older versions of `psql` can load it too. A MySQL dump leaves out GTIDs, so that it can be loaded back into the same server, and column statistics.
+- `cli.js --dump-data path/to/schema.sql`: Dumps the connected database's schema and data to specified SQL file path. The folder has to exist already. A PostgreSQL dump leaves out the `\restrict` lines that `pg_dump` 17.6 and newer write, so that older versions of `psql` can load it too, and leaves out who owns each table and who else can use it, so that any user can load it. A MySQL dump leaves out GTIDs, so that it can be loaded back into the same server, and column statistics.
 
 For the dump commands to work, you will need to ensure `pg_dump`, `mysqldump`, or `sqlite3` is in your PATH, depending on which database you use. PGlite databases cannot be dumped.
 
@@ -185,6 +187,9 @@ A command that fails exits with a code of 1.
 ### Options
 
 - Skip the prompts with `--yes`.
+- Empty your database before `--file` loads a file into it with `--replace`, such as to put it back as it was in a dump. If the file cannot be loaded, the database is left as it was, except in MariaDB and MySQL, which cannot undo dropping its tables.
+- Run the statements in a PostgreSQL file one by one with `--no-transaction`, for a file with one that cannot be in a transaction, such as `create index concurrently`. This needs `psql`.
+- Keep a PostgreSQL dump's owners and permissions with `--keep-owner`, such as when more than one user can use your database. Only an admin or the same user can load it then.
 - Suppress logs and warnings with `--suppress-logs`.
 - Suppress errors with `--suppress-errors`.
 - Enable verbose logging with `--enable-verbose`.
@@ -195,6 +200,7 @@ It is recommended that you create npm scripts in your app's package.json file to
 
 - `npm run create-db`: Executes `node [...]/cli.js --create`.
 - `npm run destroy-db`: Executes `node [...]/cli.js --destroy`.
+- `npm run migrate`: Executes `node [...]/cli.js --migrate`.
 - `npm run db-file -- file.sql`: Executes `node [...]/cli.js --file file.sql`.
 - `npm run db-schema-dump -- path/to/schema.sql`: Executes `node [...]/cli.js --dump-schema path/to/schema.sql`.
 - `npm run db-data-dump -- path/to/schema.sql`: Executes `node [...]/cli.js --dump-data path/to/schema.sql`.
@@ -222,13 +228,66 @@ Every step is safe to run again: creating a user or a database that is there alr
 - `setup.dropDatabase(database)`: Drops a database, closing any connections to it first. Defaults to your `config`'s.
 - `setup.dropUser(user)`: Drops a user. Defaults to your `config`'s.
 - `setup.userExists(user)` and `setup.databaseOwner(database)`: Whether a user is there, and who owns a database, or `null` when it is not there. Only PostgreSQL databases have an owner, so any other database that is there is `true`.
-- `setup.load(file, { database, credentials })`: Runs the SQL in a file against a database, as the user in `credentials`, which defaults to your `config`. See `cli.js --file` for how.
-- `setup.dump(file, { database, credentials, schemaOnly })`: Writes a database's schema and data, or its schema alone, to a file, as the user in `credentials`, which defaults to your `config`. See `cli.js --dump-data` for how.
+- `setup.load(file, { database, credentials, replace, transaction })`: Runs the SQL in a file against a database, as the user in `credentials`, which defaults to your `config`. See `cli.js --file` for how. Set `replace` to `true` to empty the database first, as `--replace` does, or `transaction` to `false` to do what `--no-transaction` does.
+- `setup.dump(file, { database, credentials, schemaOnly, keepOwner, mode })`: Writes a database's schema and data, or its schema alone, to a file, as the user in `credentials`, which defaults to your `config`. See `cli.js --dump-data` for how. Set `keepOwner` to `true` to do what `--keep-owner` does. `mode` is the file's permissions, such as `0o600` for a backup that no other user of the machine can read.
+- `setup.migrate({ database, credentials, log })` and `setup.migrationStatus({ database, credentials })`: Do what `db.migrate()` and `db.migrationStatus()` do, as the user in `credentials`, which defaults to your `config`. See [migrations](#migrations). Nothing is logged unless you supply a `log` function, which is called with each line.
 - `setup.connectedAs()`: The user, host, and port the admin connection connected with, for saying so, or `null` for PGlite and SQLite.
 - `setup.config` and `setup.engine`: The config that was loaded, and the name of the database it uses by default.
 - `setup.close()`: Closes the admin connection.
 
 PGlite and SQLite databases are files, with no users, so the user steps do nothing for them, and the database steps create and delete the file. Dropping one refuses to delete a folder that has something else in it. PGlite databases cannot be dumped.
+
+## Migrations
+
+Once a database has data in it that you want to keep, you cannot create it again each time its schema changes. Instead, write each change as a migration, which is a script that runs once on every copy of your database, such as the one on your computer and the one in production.
+
+To start, make a folder for them and set it as `migrations` in your config, next to `config`:
+
+```json
+"migrations": "db/migrations"
+```
+
+Each migration is a file in that folder whose name starts with a number, since they run in the order of their numbers. For example, `db/migrations/1-add-nicknames.js`:
+
+```javascript
+module.exports = {
+  description: 'gives each user a nickname', // optional, and only used in logs
+  async up ({ query, log }) {
+    await query('alter table users add column nickname varchar(64)')
+    const { rows } = await query('select id, name from users')
+    for (const { id, name } of rows) await query('update users set nickname = ? where id = ?', [name.split(' ')[0], id])
+    log(`${rows.length} users have a nickname now`)
+  }
+}
+```
+
+`query()` works like `db.query()`, and `log()` logs a line. The file can be an ES module too.
+
+To run the ones that your database has not had yet, either run `cli.js --migrate` or call `db.migrate()`, such as when your app starts. The first one that fails stops the rest and throws.
+
+To have your app refuse to start when you forgot to run them instead:
+
+```javascript
+const { pending } = await db.migrationStatus()
+if (pending.length) throw new Error(`The database has not had these migrations yet: ${pending.map(({ id }) => id).join(', ')}`)
+```
+
+`db.migrationStatus()` resolves to an object with these lists. Everything in them has an `id`, which is its file name without the extension, and an `appliedAt`, which is the date it ran, or `null`:
+
+- `migrations`: Every migration in the folder.
+- `pending`: The ones that the database has not had yet.
+- `changed`: The ones whose file has changed since they ran.
+- `unknown`: The ones that the database has had, but that are not in the folder, such as when a newer version of your app has used the same database.
+
+Some things to know:
+
+- A migration runs once on each database, so once one has run anywhere that matters, write another rather than changing it.
+- Each one runs in a transaction, so one that fails changes nothing. MariaDB and MySQL save each change to a schema right away though, even in a transaction, so put only one such change in each migration there.
+- A few statements cannot be in a transaction, such as `create index concurrently` in PostgreSQL, or do nothing in one, such as `pragma foreign_keys = off` in SQLite. Set `transaction: false` next to `up` for a migration that needs one of these. If it fails partway, what it did before that stays, and it runs again from the start next time.
+- There is no way to undo a migration, so make a backup first with `cli.js --dump-data backup.sql`. To go back to it, run `cli.js --file backup.sql --replace`.
+- When several copies of your app start at once, only one of them runs each migration, and the others wait for it.
+- `cli.js --create` runs your config's `schema` before the migrations, so leave that file as it was before the first one. You can also have no `schema`, and create your tables in the first migration.
+- The migrations that a database has had are recorded in a table named `schema_migrations`, which is created for you. A dump of your data includes it, so a database that you load the dump into only runs the newer ones.
 
 ## Writing schemas in a portable way
 

@@ -24,7 +24,7 @@ Multi-DB Driver also normalizes the top level query result object structure to o
 
 ### Reduce boilerplate, even if you only want to support one database
 
-This module also makes life easier for you when you're using only one database too by automating the database connection procedure, pooling procedure, sharing one connection between all of your app's files, and providing a set of command line scripts to automate common setup and teardown tasks.
+This module also makes life easier for you when you're using only one database too by automating the database connection procedure, pooling procedure, sharing one connection between all of your app's files, running each change to your schema once on every copy of your database, and providing a set of command line scripts to automate common setup and teardown tasks.
 
 ### Automatic common credential guessing to ease development
 
