@@ -43,7 +43,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "roosevelt-logger": "2.0.1",
+    "roosevelt-logger": "2.0.2",
     "yesno": "0.4.0"
   },
   "devDependencies": {
