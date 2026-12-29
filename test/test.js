@@ -4,8 +4,9 @@ const fs = require('fs')
 const net = require('net')
 const os = require('os')
 const path = require('path')
-const { spawnSync } = require('child_process')
+const { execFile, spawnSync } = require('child_process')
 const { setTimeout: wait } = require('timers/promises')
+const { promisify } = require('util')
 const loadDriver = require('../lib/loadDriver')
 const multiDb = require('../multi-db-driver')
 const reportPrerequisites = require('./util/reportPrerequisites')
@@ -376,7 +377,7 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
         engine === 'sqlite' ? 'select 1' : 'select repeat(\'x\', 2000000)', // more than a pipe can hold if nothing reads it
         isPostgres ? 'select \'{"a": 1}\'::jsonb ? \'a\'' : 'select 1'
       ].join(';\n') + ';\n')
-      const mistaken = write('mistaken.sql', 'not sql;')
+      const mistaken = write('mistaken.sql', 'create table if not exists half_loaded (a integer);\nnot sql;')
 
       for (const PATH of [process.env.PATH, '']) {
         replace(t, process.env, 'PATH', PATH)
@@ -385,8 +386,43 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
         await withDb(configFor(engine, { [engine]: { config: { ...configs[engine].config, database: other } } }), async db => assert.deepEqual((await db.query(select)).rows, [people[0]]))
         await withDb(config, async db => assert.rejects(db.query(select), /exist|no such table/))
         await assert.rejects(setup.load(mistaken), /syntax/i)
+        if (isPostgres) await withDb(config, async db => assert.rejects(db.query('select * from half_loaded'), /exist/)) // the others do not undo what came before the mistake
         await assert.rejects(setup.load(inScratch('not-there.sql')), /there is no file at/)
         await setup.dropDatabase(other)
+      }
+    })
+
+    it('should replace everything in a database with a file, with or without the command line tool of its server', async t => {
+      const file = write('replacement.sql', `${createTable};\ninsert into test_table values ('magnus', 'chess master');\n`)
+      const mistaken = write('mistaken.sql', `${createTable};\nnot sql;`)
+      for (const PATH of [process.env.PATH, '']) {
+        replace(t, process.env, 'PATH', PATH)
+        await recreate(setup)
+        await withDb(config, async db => {
+          await db.query(createTable)
+          await db.query('create table referring (name varchar(64), foreign key (name) references test_table (name))')
+          await db.query('create view a_view as select name from test_table')
+          await db.query(insert, ['someone', 'else'])
+          if (!isPostgres) return
+          await db.query('create schema another')
+          await db.query('create table another.one (a integer)')
+          await db.query('select lo_create(42)')
+        })
+
+        if (!isMysql) { // which cannot undo what came before the mistake
+          await assert.rejects(setup.load(mistaken, { replace: true }), /syntax/i)
+          await withDb(config, async db => assert.deepEqual((await db.query('select name from a_view')).rows, [{ name: 'someone' }]))
+        }
+        for (let i = 0; i < 2; i++) await setup.load(file, { replace: true })
+        await withDb(config, async db => {
+          assert.deepEqual((await db.query(select)).rows, [people[0]])
+          await assert.rejects(db.query('select * from referring'), /exist|no such table/)
+          await assert.rejects(db.query('select * from a_view'), /exist|no such table/)
+          if (engine === 'sqlite') assert.deepEqual((await db.query('pragma journal_mode')).rows, [{ journal_mode: 'wal' }])
+          if (!isPostgres) return
+          assert.deepEqual((await db.query('select nspname from pg_namespace where nspname !~ \'^pg_\' order by nspname')).rows.map(({ nspname }) => nspname), ['information_schema', 'public'])
+          assert.deepEqual((await db.query('select has_schema_privilege(\'pg_monitor\', \'public\', \'usage\') as others, count(oid)::int as large_objects from pg_largeobject_metadata')).rows, [{ others: true, large_objects: 0 }])
+        })
       }
     })
 
@@ -407,6 +443,10 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
         await appSetup.dump(file)
         assert.match(fs.readFileSync(file, 'utf8'), /another/)
         assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /^\\(un)?restrict /m) // which older versions of psql refuse
+        if (os.platform() !== 'win32') { // which has no such permissions
+          await appSetup.dump(file, { mode: 0o600 })
+          assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+        }
 
         await recreate(setup)
         await appSetup.load(file)
@@ -427,6 +467,34 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
     }
 
     if (engine === 'postgres') {
+      it('should dump a database that any user can load, or that keeps its owner and permissions', { skip: !canDump }, async () => {
+        const other = `${user}_2`
+        await setup.createUser({ user: other })
+        await withDb(config, async db => {
+          await db.query(createTable)
+          await db.query(`grant select on test_table to ${other}`)
+        })
+        await setup.dump(inScratch('kept.sql'), { keepOwner: true })
+        await setup.dump(inScratch('dump.sql'))
+        const [kept, dump] = ['kept.sql', 'dump.sql'].map(file => fs.readFileSync(inScratch(file), 'utf8'))
+        assert.match(kept, new RegExp(`owner to ${user}[^]*grant select on table public\\.test_table to ${other}`, 'i'))
+        assert.doesNotMatch(dump, new RegExp(user))
+
+        await setup.createDatabase({ owner: other })
+        const credentials = { ...configs.postgres.config, user: other }
+        await assert.rejects(setup.load(inScratch('kept.sql'), { credentials, replace: true }), /must be able to SET ROLE|must be member of role/)
+        await setup.load(inScratch('dump.sql'), { credentials, replace: true })
+        await withDb(configFor('postgres', { postgres: { config: credentials } }), async db => assert.deepEqual((await db.query(select)).rows, []))
+        await setup.dropDatabase()
+        await setup.dropUser(other)
+      })
+
+      it('should run statements that cannot be in a transaction when transaction is off', { skip: !canDump && 'it needs psql' }, async () => {
+        const file = write('concurrently.sql', `${createTable};\ncreate index concurrently on test_table (description);\n`)
+        await assert.rejects(setup.load(file), /cannot run inside a transaction block/)
+        await setup.load(file, { transaction: false })
+      })
+
       it('should keep every byte of a dump that is not utf-8', { skip: !canDump }, async t => {
         await withDb(config, async db => {
           await db.query(createTable)
@@ -466,6 +534,134 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
     }
   })
 
+  describe(`Migrations for ${label}`, { skip: !isAvailable }, () => {
+    const createSteps = 'exports.up = ({ query }) => query("create table steps (step integer)")'
+    const addStep = step => `exports.up = ({ query }) => query('insert into steps values (?)', [${step}])`
+    const ids = migrations => migrations.map(({ id }) => id)
+    const steps = async db => (await db.query('select step from steps order by step')).rows.map(({ step }) => step)
+    let setup
+
+    before(async () => {
+      setup = await multiDb.setup(config)
+    })
+
+    beforeEach(() => recreate(setup))
+
+    after(async () => {
+      await setup.dropDatabase()
+      await setup.dropUser()
+      await setup.close()
+    })
+
+    // writes migrations to a folder and returns a config for a database that has them
+    function withMigrations (folder, files, options) {
+      for (const [name, source] of Object.entries(files)) write(`${engine}-${folder}/${name}`, source)
+      return configFor(engine, { [engine]: { ...configs[engine], migrations: inScratch(`${engine}-${folder}`) }, ...options })
+    }
+
+    it('should run each migration once, in the order of their numbers', async () => {
+      const migrating = withMigrations('order', {
+        '1-create-steps.js': `${createSteps}\nexports.description = 'where the others write'`,
+        '2-two.mjs': 'export async function up ({ query, log }) { await query("insert into steps values (?)", [2]); log("wrote 2") }',
+        '10-ten.cjs': 'exports.up = async ({ query }) => { const { rows } = await query("select step from steps"); await query("insert into steps values (?)", [rows[0].step * 5]) }',
+        'helper.js': 'throw new Error("it is not a migration")',
+        '1-create-steps.sql': 'not a migration either'
+      })
+      const all = ['1-create-steps', '2-two', '10-ten']
+      await withDb(migrating, async db => {
+        const lines = []
+        assert.deepEqual(ids((await db.migrationStatus()).pending), all)
+        assert.deepEqual(ids(await db.migrate({ log: line => lines.push(line) })), all)
+        assert.deepEqual(lines, ['Running 1-create-steps: where the others write', 'Running 2-two', '  wrote 2', 'Running 10-ten'])
+        assert.deepEqual(await steps(db), [2, 10])
+        assert.deepEqual(await db.migrate(), [])
+
+        const { migrations, pending, changed, unknown } = await db.migrationStatus()
+        assert.deepEqual([ids(migrations), pending, changed, unknown], [all, [], [], []])
+        for (const { appliedAt } of migrations) assert.ok(Math.abs(Date.now() - appliedAt) < 60000)
+      })
+    })
+
+    it('should say which migrations have changed since they ran, and which it does not know', async () => {
+      const migrating = withMigrations('changed', { '1-create-steps.js': `${createSteps}\n`, '2-two.js': addStep(2), '3-three.js': addStep(3) })
+      await withDb(migrating, async db => {
+        await db.migrate()
+        write(`${engine}-changed/1-create-steps.js`, `${createSteps}\r\n`) // as git can check it out on windows
+        write(`${engine}-changed/2-two.js`, addStep(20))
+        fs.rmSync(inScratch(`${engine}-changed/3-three.js`))
+        const { pending, changed, unknown } = await db.migrationStatus()
+        assert.deepEqual([pending, ids(changed), ids(unknown)], [[], ['2-two'], ['3-three']])
+        assert.ok(unknown[0].appliedAt instanceof Date)
+
+        const lines = []
+        assert.deepEqual(await db.migrate({ log: line => lines.push(line) }), [])
+        assert.deepEqual(lines, ['Warning: 2-two has changed since it ran on this database, and will not run again.'])
+        assert.deepEqual(await steps(db), [2, 3])
+      })
+    })
+
+    it('should stop at a migration that fails, and roll it back if the database can', async () => {
+      const files = { '1-create-steps.js': createSteps, '3-three.js': addStep(3) }
+      const failing = withMigrations('failing', { ...files, '2-fails.js': 'exports.up = async ({ query }) => { await query("create table half_done (a integer)"); await query("not sql") }' })
+      await withDb(failing, async db => {
+        await assert.rejects(db.migrate(), isMysql ? /^Error: 2-fails failed, and what it did before that can still be in place: .*syntax/i : /^Error: 2-fails failed and was rolled back, so the database is as it was before it: .*syntax/i)
+        assert.deepEqual(ids((await db.migrationStatus()).pending), ['2-fails', '3-three'])
+        if (isMysql) await db.query('drop table half_done')
+        else await assert.rejects(db.query('select * from half_done'), /exist|no such table/)
+        assert.deepEqual(await steps(db), [])
+      })
+      await withDb(withMigrations('fixed', { ...files, '2-fails.js': addStep(2) }), async db => {
+        assert.deepEqual(ids(await db.migrate()), ['2-fails', '3-three'])
+        assert.deepEqual(await steps(db), [2, 3])
+      })
+    })
+
+    it('should not run a migration in a transaction if it says not to, and leave none of its own open when it fails', async () => {
+      const source = `${addStep(1).replace('(', 'async (').replace('=> ', '=> { await ')}; await query('begin'); await query('insert into steps values (2)'); throw new Error('stop') }\nexports.transaction = false`
+      await withDb(withMigrations('no-transaction', { '1-create-steps.js': createSteps, '2-fails.js': source }), async db => {
+        await assert.rejects(db.migrate(), /2-fails failed, and what it did before that can still be in place: stop/)
+        await db.query('insert into steps values (3)')
+      })
+      await withDb(config, async db => assert.deepEqual(await steps(db), [1, 3]))
+    })
+
+    if (engine !== 'pglite') { // which one process can use at a time
+      it('should run each migration once when two processes run them at the same time', async () => {
+        const slowly = step => `exports.up = async ({ query }) => { await new Promise(resolve => setTimeout(resolve, 200)); await query('insert into steps values (?)', [${step}]) }`
+        const migrating = withMigrations('twice', { '1-create-steps.js': createSteps, '2-two.js': slowly(2), '3-three.js': slowly(3) })
+        const script = `require(${JSON.stringify(require.resolve('../multi-db-driver'))})(${JSON.stringify(migrating)}).then(async db => { console.log((await db.migrate()).length); await db.endConnection() })`
+        const runs = await Promise.all([1, 2].map(() => promisify(execFile)(process.execPath, ['-e', script], { cwd: scratch })))
+        assert.equal(runs.reduce((total, { stdout }) => total + Number(stdout), 0), 3)
+        await withDb(config, async db => assert.deepEqual(await steps(db), [2, 3]))
+      })
+    }
+
+    it('should run none of them if one is missing what it needs, or shares its number', async () => {
+      await withDb(withMigrations('incomplete', { '1-create-steps.js': createSteps, '2-empty.js': '' }), async db => {
+        await assert.rejects(db.migrate(), /2-empty\.js needs to export an up function/)
+        await assert.rejects(steps(db), /exist|no such table/)
+      })
+      await withDb(withMigrations('shared-number', { '1-create-steps.js': createSteps, '01-again.js': createSteps }), db => assert.rejects(db.migrate(), /more than one migration in .+ is numbered 1/))
+      await withDb(config, db => assert.rejects(db.migrationStatus(), /does not say which folder the migrations are in/))
+    })
+
+    it('should run them from a script that sets up a database, and know which ones a dump of it has had', async () => {
+      const migrating = withMigrations('from-setup', { '1-create-steps.js': createSteps, '2-two.js': addStep(2) })
+      const migratingSetup = await multiDb.setup(migrating)
+      const lines = []
+      assert.deepEqual(ids(await migratingSetup.migrate({ log: line => lines.push(line) })), ['1-create-steps', '2-two'])
+      assert.equal(lines.length, 2)
+      if (canDump) {
+        await migratingSetup.dump(inScratch('migrated.sql'))
+        await recreate(setup)
+        await migratingSetup.load(inScratch('migrated.sql'))
+      }
+      assert.deepEqual((await migratingSetup.migrationStatus()).pending, [])
+      assert.deepEqual(await migratingSetup.migrate(), [])
+      await migratingSetup.close()
+    })
+  })
+
   describe(`CLI for ${label}`, { skip: !isAvailable }, () => {
     const cliConfig = { default: engine, [engine]: { ...configs[engine], schema: write('schema.sql', `${createTable};`) } }
 
@@ -485,9 +681,39 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
       }
     })
 
+    it('should run migrations with --migrate, or after creating a database with --create, and list them with --migration-status', async () => {
+      const addColumn = write(`${engine}-cli/1-add-age.js`, 'exports.up = ({ query }) => query("alter table test_table add column age integer")')
+      const migrating = { ...cliConfig, [engine]: { ...cliConfig[engine], migrations: path.dirname(addColumn) } }
+      const runs = [['--migration-status'], ['--migrate', '--yes'], ['--migrate'], ['--create', '--yes'], ['--migration-status']].map(args => runCli(migrating, args))
+      assert.deepEqual(runs.map(({ status }) => status), [0, 0, 0, 0, 0], runs.map(({ output }) => output).join('\n'))
+      const [before, migrate, again, create, after] = runs.map(({ stdout }) => stdout)
+      assert.match(before, /1-add-age has not run yet/)
+      assert.match(migrate, /Running 1-add-age/)
+      assert.doesNotMatch(again, /Running|Proceed/)
+      assert.match(create, /Running 1-add-age/)
+      assert.match(after, /1-add-age ran at \d{4}-/)
+
+      write(`${engine}-cli/1-add-age.js`, '// changed')
+      assert.match(runCli(migrating, ['--migration-status']).output, /1-add-age has changed since it ran/)
+      fs.renameSync(addColumn, addColumn.replace('1-add-age', '2-other'))
+      assert.match(runCli(migrating, ['--migration-status']).output, /2-other has not run yet[^]*1-add-age ran at .+, but it is not in /)
+      await withDb(config, async db => assert.deepEqual((await db.query('select age from test_table')).rows, []))
+      const { status, output } = runCli(cliConfig, ['--migrate', '--yes'])
+      assert.equal(status, 1)
+      assert.match(output, /does not say which folder the migrations are in/)
+      run('--create')
+      await withDb(config, db => db.query(insert, ['magnus', 'chess master']))
+    })
+
     it('should run a file with --file', async () => {
       run('--file', write('insert.sql', 'insert into test_table values (\'nick\', \'software engineer\');'))
       await withDb(config, async db => assert.deepEqual((await db.query(select)).rows, people.slice(0, 2)))
+    })
+
+    it('should empty the database first with --replace, and run statements one by one with --no-transaction', async () => {
+      run('--file', write('replacement.sql', `${createTable};\ninsert into test_table values ('magnus', 'chess master');\n`), '--replace')
+      await withDb(config, async db => assert.deepEqual((await db.query(select)).rows, [people[0]]))
+      if (engine === 'postgres' && canDump) run('--file', write('concurrently.sql', 'create index concurrently on test_table (description);'), '--no-transaction')
     })
 
     if (dumpCommand) {
@@ -499,6 +725,10 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
         assert.doesNotMatch(schema, /chess master/)
         assert.match(data, /create table/i)
         assert.match(data, /chess master/)
+        if (engine !== 'postgres') return // the others have no owners
+        assert.doesNotMatch(data, /owner to/i)
+        run('--dump-data', 'data.sql', '--keep-owner')
+        assert.match(fs.readFileSync(inScratch('cli/data.sql'), 'utf8'), /owner to/i)
       })
     }
 
@@ -601,6 +831,7 @@ describe('Queries', () => {
       assert.match(errors.join(''), /SQLite query error.*not sql/s)
       assert.match((await db.query(1)).error.message, /neither a string nor an object/)
       assert.equal((await db.transaction(async () => { throw new Error('stop') })).error.message, 'stop')
+      assert.match((await db.migrate()).error.message, /does not say which folder/)
     })
   })
 
@@ -822,10 +1053,19 @@ describe('Shared connection', () => {
     assert.deepEqual(await all(), [{ a: 42 }])
   })
 
+  it('should run migrations', async () => {
+    write('shared-migrations/1-create-t.js', 'exports.up = ({ query }) => query("create table t (a integer)")')
+    await multiDb.connect({ ...config, sqlite: { ...config.sqlite, migrations: inScratch('shared-migrations') } })
+    assert.equal((await multiDb.migrationStatus()).pending.length, 1)
+    assert.equal((await multiDb.migrate()).length, 1)
+    assert.deepEqual((await multiDb.query('select a from t')).rows, [])
+  })
+
   it('should refuse queries before it connects and after it has ended', async () => {
     await multiDb.endConnection()
     await assert.rejects(multiDb.query('select 1'), /no shared connection/)
     await assert.rejects(multiDb.transaction(async () => {}), /no shared connection/)
+    await assert.rejects(multiDb.migrate(), /no shared connection/)
     const db = await multiDb.connect(config)
     await multiDb.query('select 1')
     await multiDb.endConnection()

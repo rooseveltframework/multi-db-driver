@@ -1,3 +1,11 @@
+## 2.2.0
+
+- Added migrations: numbered scripts that each change a database once. Set the new `migrations` param to the folder they are in, then run the ones a database has not had yet with `db.migrate()`, `setup.migrate()`, or `cli.js --migrate`, and check which it has had with `db.migrationStatus()`, `setup.migrationStatus()`, or `cli.js --migration-status`. `cli.js --create` runs them too. See [migrations](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#migrations).
+- Added a `replace` option to `setup.load()`, and `--replace` to `cli.js --file`, which empty the database first, such as to restore a backup.
+- Added a `mode` option to `setup.dump()`, which sets the file's permissions, such as to keep a backup from the machine's other users.
+- Changed PostgreSQL dumps to leave out who owns each table and who else can use it, so that any user can load them. To keep those, set the new `keepOwner` option of `setup.dump()` to `true`, or use `--keep-owner`.
+- Changed loading a PostgreSQL file with `psql` to run it in one transaction, so that a file that fails leaves nothing behind, which is how it already worked without `psql`. To load a file with a statement that cannot be in a transaction, such as `create index concurrently`, set the new `transaction` option of `setup.load()` to `false`, or use `--no-transaction`.
+
 ## 2.1.2
 
 - Added `multiDb.connect(config)`, which makes one connection for your whole app to share. Any file can then call `query()`, `transaction()`, and `endConnection()` on the module itself. See [sharing one connection across your app](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#sharing-one-connection-across-your-app).

@@ -19,6 +19,7 @@ The following params are available when creating your Multi-DB Driver config fil
     - If the credentials you specify do not exist, they can be created from the CLI scripts, which will use the `adminConfig` to connect in order to create the less privileged credentials.
   - `adminConfig` *[Object]*:  Same as `config` but you should configure it to use more privileged credentials, e.g. an account that is authorized to create tables, drop tables, administrate other users, etc. This config will be used for the CLI scripts for setup and teardown tasks. The regular, typically less-privileged config will be used for your app's business logic. PGlite and SQLite have no users, so they do not need one.
   - `schema` *[String]*: Relative path to a file with what set of SQL statements you want to execute against your database when it is freshly created by the CLI scripts, if any. Default: `undefined`.
+  - `migrations` *[String]*: Relative path to a folder with your database's [migrations](./USAGE.md#migrations), which change its schema or its data after it is created, if any. Default: `undefined`.
 
 ### Optional params
 
@@ -198,6 +199,10 @@ This is the structure of the `db` object that Multi-DB Driver returns:
         - `result` *[Object]*: The resulting object from the query the database driver gives you.
 
 - `db.transaction(work)` *[Function]*: Runs several queries as one transaction. See [transactions](./USAGE.md#transactions).
+
+- `db.migrate({ log })` *[Function]*: Runs each of your [migrations](./USAGE.md#migrations) that the database has not had yet, and resolves to a list of the ones it ran. To handle what it logs yourself, supply a `log` function, which is called with each line.
+
+- `db.migrationStatus()` *[Function]*: Says which of your migrations the database has had. See [migrations](./USAGE.md#migrations) for what it resolves to.
 
 - `db.testConnection()` *[Function]*: Runs `select 1` against the default database and logs whether it worked. Returns the result, or `undefined` if it failed.
 
