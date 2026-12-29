@@ -29,7 +29,7 @@ Here's how to set up a development environment to hack on `multi-db-driver`'s co
     - `sudo apt install mysql-server`
     - `sudo mysqld --initialize`
     - `sudo mysql -u root`
-    - `ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'password';`
+    - `ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY 'password';`
 - Install PostgreSQL:
   - Windows:
     - Install from: https://www.enterprisedb.com/downloads/postgres-postgresql-downloads

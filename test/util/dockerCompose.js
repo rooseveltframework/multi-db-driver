@@ -1,29 +1,21 @@
 const { spawnSync } = require('child_process')
 
-const probe = (command, args) => spawnSync(command, args, { shell: false, stdio: 'ignore' }).status === 0
+const works = ([command, ...args]) => spawnSync(command, args, { stdio: 'ignore' }).status === 0
 
-// find how compose is available here, if at all. it ships two ways: as a docker cli plugin invoked as `docker compose`, and as the older standalone `docker-compose` binary
+// finds docker compose, which is either a plugin for the docker command or a command of its own
 //
-// returns { command, args, label } for whichever is present, or null
-module.exports = function findDockerCompose () {
-  if (!probe('docker', ['--version'])) return null // no docker at all
-  if (probe('docker', ['compose', 'version'])) return { command: 'docker', args: ['compose'], label: 'docker compose' }
-  if (probe('docker-compose', ['version'])) return { command: 'docker-compose', args: [], label: 'docker-compose' }
-  return null
+// returns { command }, or { missing } which says what to install or start first
+module.exports = () => {
+  if (!works(['docker', '--version'])) return { missing: 'Docker is not installed. To install it, see https://docs.docker.com/get-started/get-docker/' }
+  if (!works(['docker', 'info'])) return { missing: 'Docker is installed, but it is not running.' }
+  const command = [['docker', 'compose'], ['docker-compose']].find(command => works([...command, 'version']))
+  if (command) return { command }
+  return {
+    missing: `Docker Compose is not installed. It is included with Docker Desktop, or can be installed with:
+
+  Debian/Ubuntu  sudo apt install docker-compose-v2 (or docker-compose-plugin if Docker came from Docker's own apt repo)
+  Fedora/RHEL    sudo dnf install docker-compose
+  Arch           sudo pacman -S docker-compose
+  macOS          brew install docker-compose`
+  }
 }
-
-module.exports.dockerInstalled = () => probe('docker', ['--version'])
-
-// docker is running rather than merely installed
-module.exports.dockerRunning = () => probe('docker', ['info'])
-
-// compose is packaged differently depending on where docker itself came from. distributions ship it as docker-compose-v2; docker's own apt repo calls the same thing docker-compose-plugin, and only that repo carries that name
-module.exports.installHints = {
-  'Debian/Ubuntu': 'sudo apt install docker-compose-v2',
-  'Fedora/RHEL': 'sudo dnf install docker-compose',
-  Arch: 'sudo pacman -S docker-compose',
-  macOS: 'included with Docker Desktop, or brew install docker-compose',
-  Windows: 'included with Docker Desktop'
-}
-
-module.exports.installNote = 'if you installed Docker from Docker\'s own apt repo rather than your distribution\'s, the package is called docker-compose-plugin instead'

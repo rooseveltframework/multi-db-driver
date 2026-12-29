@@ -1,3 +1,32 @@
+## 2.1.2
+
+- Added `multiDb.connect(config)`, which makes one connection for your whole app to share. Any file can then call `query()`, `transaction()`, and `endConnection()` on the module itself. See [sharing one connection across your app](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#sharing-one-connection-across-your-app).
+- Added "did you mean" suggestions for typos in configs, query objects, and CLI options.
+- Added `setup.config`, the config that `multiDb.setup()` loaded.
+- Fixed `setup.dropDatabase()`, `cli.js --create`, and `cli.js --destroy` deleting a folder that is not a database when `database` names one.
+- Fixed PostgreSQL dumps corrupting text that is not UTF-8 or that has a Unicode line separator in it.
+- Fixed dumping a SQLite database that is not there replacing the previous dump with an empty one.
+- Fixed `setup.load()` ignoring its `database` option for PGlite and SQLite, and for PostgreSQL when `psql` is not installed.
+- Fixed `setup.load()` and `cli.js --file` hanging when a file's statements return a lot of data, and failing with version 9.4 and newer of MySQL's command line client.
+- Fixed MySQL dumps and loads ignoring the configured port when the host is `localhost`.
+- Fixed MySQL dumps failing to load back into a server that has GTIDs on, which newer versions do by default.
+- Fixed dumping a MariaDB database with the `mysqldump` from MySQL 8.0.
+- Fixed `multiDb.setup()` and the CLI scripts ignoring `guessCredentials` in a config file, and connecting as the app's user when `MULTI_DB_DRIVER_CONFIG_LOCATION` names a file with `mergeConfig: false`.
+- Fixed the CLI scripts exiting without an error when the command is missing or misspelled, or when a prompt is not answered.
+- Fixed `setup.connectedAs()` failing with a type error when no admin could connect.
+- Fixed a broken PGlite database, or a PostgreSQL connection that drops during a transaction, crashing the process.
+- Fixed a PostgreSQL login that fails for lack of a password keeping the process from exiting.
+- Fixed a failed MariaDB login taking 10 seconds and not saying why.
+- Fixed queries with an array of rows, and malformed queries with `throwOnError` off, resolving to `undefined`.
+- Fixed `tx.query()` not accepting a query object or an array of rows.
+- Fixed placeholders before `||` and `&&`, and the `@?` operator, breaking PostgreSQL and PGlite queries.
+- Fixed SQLite configs ignoring driver options such as `readonly`, and using a temporary database when `database` is missing.
+- Fixed SQLite `:memory:` databases failing to open on Windows.
+- Fixed errors that did not say why a config file, a driver, or a SQLite database could not be loaded, or why guessed credentials were needed.
+- Fixed `guessCredentials` trying a database that MariaDB servers do not have.
+- Fixed the module failing to load when the user running it has no name, which is common in containers.
+- Updated dependencies.
+
 ## 2.1.1
 
 - Fixed a bug that caused an app whose entry script is named `cli.js` to be treated as Multi-DB Driver's own CLI, which made SQLite and PGlite queries ignore their params and return no rows, made failed queries resolve to `{ error }` rather than throw, and turned on `guessCredentials` outside development.

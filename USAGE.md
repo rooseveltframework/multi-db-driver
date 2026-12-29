@@ -7,7 +7,7 @@ List of currently-supported database drivers:
 - [mariadb](https://www.npmjs.com/package/mariadb) for MariaDB.
 - [mysql2](https://www.npmjs.com/package/mysql2) for MySQL.
 - [pg](https://www.npmjs.com/package/pg) for PostgreSQL.
-- [pglite](https://www.npmjs.com/package/@electric-sql/pglite) for PGlite.
+- [@electric-sql/pglite](https://www.npmjs.com/package/@electric-sql/pglite) for PGlite.
 - [better-sqlite3](https://www.npmjs.com/package/better-sqlite3) for SQLite.
 
 Then mark the `multi-db-driver` npm package as a dependency in your app as well. Multi-DB Driver is generally designed to work with recent versions of each supported database driver. Older versions and newer versions are likely to work too, but we do not test every combination. If you find a version that doesn't work, please open an issue.
@@ -22,13 +22,41 @@ const db = await require('multi-db-driver')(config)
 
 If you do not supply a `config` object in the constructor, Multi-DB Driver will attempt to load your config from either a `.multi-db-config.json` or `.multi-db-driver-config.json` file that should most commonly be placed in the root directory of your app.
 
-Multi-DB Driver will look for that file in up to 3 directories above where the Multi-DB Driver module is located (e.g. looking at parent directories starting with node_modules). You can change this behavior by setting the `MULTI_DB_DRIVER_CONFIG_FILE_SEARCH_ATTEMPTS` environment variable to a number other than 3. The default value of 3 will in most circumstances include the root directory of your app as one of the locations that will be searched for your Multi-DB Driver config, which is why it's the default value.
+Multi-DB Driver will look for that file in up to 3 directories: the one your app is run from, then the 2 above it. You can change this behavior by setting the `MULTI_DB_DRIVER_CONFIG_FILE_SEARCH_ATTEMPTS` environment variable to a number other than 3.
 
 If you want to set a location for the config file manually, then set the `MULTI_DB_DRIVER_CONFIG_LOCATION` environment variable to the absolute path on your filesystem to where your config is.
+
+If a config file cannot be loaded, such as because it is not valid JSON, your app logs an error and carries on without it. The CLI scripts and `multiDb.setup()` stop instead.
 
 It is recommended that you add `.multi-db-config.json` and/or `.multi-db-driver-config.json` to your .gitignore as well because they will typically contain database credentials.
 
 See "Configuration" for information about how to set up a Multi-DB Driver config.
+
+### Sharing one connection across your app
+
+`require('multi-db-driver')(config)` makes a new connection every time you call it. To make one that every file in your app can use, without passing `db` around, call `connect()` once, as your app starts:
+
+```javascript
+await require('multi-db-driver').connect(config)
+```
+
+Then use it in any other file by requiring the module:
+
+```javascript
+const db = require('multi-db-driver')
+
+async function findUser (name) {
+  const { rows } = await db.query('select * from users where name = ?', [name])
+  return rows[0]
+}
+```
+
+`db.query()` and `db.transaction()` work as described below, and `db.endConnection()` closes the connection, such as when your app exits.
+
+- `connect()` takes the same config as above and returns the same kind of `db` object, for when you need something else from it, such as `db.postgres.pool`. It throws if it cannot connect, so that your app does not start without its database.
+- A query made while it is still connecting waits for it. A query made before you call `connect()` throws.
+- There can only be one shared connection at a time, so calling `connect()` again throws until you end the first one. To use a second database, connect to it with `require('multi-db-driver')(config)` and pass its `db` object to the files that need it.
+- To test code that uses it without a database, replace `query` with a function of your own, such as with [Node.js's mocks](https://nodejs.org/api/test.html#mocking): `t.mock.method(db, 'query', async () => ({ rows: [] }))`.
 
 ## Performing database queries
 
@@ -104,6 +132,22 @@ It also combines all the other above features too, showing a maximally featurefu
 
 By default Multi-DB Driver will rewrite the query under the hood to use `$1` instead of `?` for queries being executed against PostgreSQL and PGlite. Only the placeholders are changed, and a query already written with `$1` style placeholders is left untouched. You can disable this behavior by setting `questionMarkParamsForPostgres` to `false` in your Multi-DB Driver config, or by setting `disableQuestionMarkParamsForPostgres` to `true` at the query level in the query object.
 
+### Running a query once for each row
+
+To run the same query for many rows, such as to insert all of them, supply an array of rows as the values:
+
+```javascript
+await db.query('insert into users (id, name) values (?, ?)', [
+  [1, 'someone'],
+  [2, 'someone else']
+])
+```
+
+The query runs once for each row in one transaction, so if it fails for one of them, none of them are inserted. If the query returns rows, such as with PostgreSQL's `returning`, the result's `rows` has all of them.
+
+- A row can also be an object, whose values are used in order. SQLite uses them by name instead, so its query needs `@id` and `@name` in place of each `?`.
+- Values count as rows when every one of them is an array or a plain object, and the query is not a `select`. To supply a single array or object as a value, such as for a PostgreSQL `text[]` or `jsonb` column, put it in a row of its own: `[[['a', 'b']]]`.
+
 ### Transactions
 
 To run several queries as one transaction, which are committed together or not at all, pass a function to `db.transaction()`. It is called with a `tx` whose `query()` runs each query on the same connection. The transaction is committed once the function resolves, and rolled back if it throws, and `db.transaction()` resolves to what the function returned.
@@ -116,7 +160,7 @@ const newId = await db.transaction(async tx => {
 })
 ```
 
-Unlike the transactions below, made by passing an array of rows to `db.query()`, which run one statement once for each row, the queries can be different statements, and each can use what the ones before it returned.
+Unlike passing an array of rows to `db.query()`, the queries can be different statements, and each can use what the ones before it returned.
 
 A query in a transaction always throws when it fails, whatever `throwOnError` says, since that is what stops the rest of the transaction. The transaction then rolls back, and `db.transaction()` throws the error, or resolves to `{ error }` with `throwOnError` off.
 
@@ -132,9 +176,11 @@ The `cli.js` file supports the following commands:
 - `cli.js --destroy`: Drops the user and database specified in your config.
 - `cli.js --file file.sql`: Executes the SQL statements in the specified SQL file against your database, as the regular user. A PostgreSQL, MySQL, or MariaDB file is loaded with `psql` or `mysql` when they are in your PATH, which can load what only they can, such as the `COPY ... FROM stdin` that `pg_dump` writes, and is run through the driver otherwise.
 - `cli.js --dump-schema path/to/schema.sql`: Dumps the connected database's schema to specified SQL file path. The folder has to exist already.
-- `cli.js --dump-data path/to/schema.sql`: Dumps the connected database's schema and data to specified SQL file path. The folder has to exist already. A PostgreSQL dump leaves out the `\restrict` lines that `pg_dump` 17.6 and newer write, so that older versions of `psql` can load it too.
+- `cli.js --dump-data path/to/schema.sql`: Dumps the connected database's schema and data to specified SQL file path. The folder has to exist already. A PostgreSQL dump leaves out the `\restrict` lines that `pg_dump` 17.6 and newer write, so that older versions of `psql` can load it too. A MySQL dump leaves out GTIDs, so that it can be loaded back into the same server, and column statistics.
 
-For the dump commands to work, you will need to ensure `pg_dump`, `mysqldump`, and `sqlite3` are in your PATH.
+For the dump commands to work, you will need to ensure `pg_dump`, `mysqldump`, or `sqlite3` is in your PATH, depending on which database you use. PGlite databases cannot be dumped.
+
+A command that fails exits with a code of 1.
 
 ### Options
 
@@ -169,19 +215,20 @@ await setup.dump('backups/before-deploy.sql')
 await setup.close()
 ```
 
-Every step is safe to run again: creating a user or a database that is there already leaves it be, apart from setting the user's password to the one given, and dropping one that is not there does nothing.
+Every step is safe to run again: creating a user or a database that is there already leaves it be, apart from setting the user's password or the database's owner to the one given, and dropping one that is not there does nothing.
 
 - `setup.createUser({ user, password })`: Creates a user, or sets the password of one that is there. Defaults to the user and password in your `config`.
 - `setup.createDatabase({ database, owner })`: Creates a database owned by the user given, and lets that user create things in it. Defaults to the database and user in your `config`.
 - `setup.dropDatabase(database)`: Drops a database, closing any connections to it first. Defaults to your `config`'s.
 - `setup.dropUser(user)`: Drops a user. Defaults to your `config`'s.
-- `setup.userExists(user)` and `setup.databaseOwner(database)`: Whether a user is there, and who owns a database, or `null` when it is not there.
+- `setup.userExists(user)` and `setup.databaseOwner(database)`: Whether a user is there, and who owns a database, or `null` when it is not there. Only PostgreSQL databases have an owner, so any other database that is there is `true`.
 - `setup.load(file, { database, credentials })`: Runs the SQL in a file against a database, as the user in `credentials`, which defaults to your `config`. See `cli.js --file` for how.
 - `setup.dump(file, { database, credentials, schemaOnly })`: Writes a database's schema and data, or its schema alone, to a file, as the user in `credentials`, which defaults to your `config`. See `cli.js --dump-data` for how.
-- `setup.connectedAs()`: The user, host, and port the admin connection connected with, for saying so.
+- `setup.connectedAs()`: The user, host, and port the admin connection connected with, for saying so, or `null` for PGlite and SQLite.
+- `setup.config` and `setup.engine`: The config that was loaded, and the name of the database it uses by default.
 - `setup.close()`: Closes the admin connection.
 
-PGlite and SQLite databases are files, with no users, so the user steps do nothing for them, and the database steps create and delete the file. PGlite databases cannot be dumped.
+PGlite and SQLite databases are files, with no users, so the user steps do nothing for them, and the database steps create and delete the file. Dropping one refuses to delete a folder that has something else in it. PGlite databases cannot be dumped.
 
 ## Writing schemas in a portable way
 
