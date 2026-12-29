@@ -4,7 +4,7 @@
 
 services:
   postgres:
-    image: postgres:18-bookworm
+    image: postgres:19-bookworm
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
