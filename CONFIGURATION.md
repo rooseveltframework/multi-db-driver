@@ -20,6 +20,7 @@ The following params are available when creating your Multi-DB Driver config fil
   - `adminConfig` *[Object]*:  Same as `config` but you should configure it to use more privileged credentials, e.g. an account that is authorized to create tables, drop tables, administrate other users, etc. This config will be used for the CLI scripts for setup and teardown tasks. The regular, typically less-privileged config will be used for your app's business logic. PGlite and SQLite have no users, so they do not need one.
   - `schema` *[String]*: Relative path to a file with what set of SQL statements you want to execute against your database when it is freshly created by the CLI scripts, if any. Default: `undefined`.
   - `migrations` *[String]*: Relative path to a folder with your database's [migrations](./USAGE.md#migrations), which change its schema or its data after it is created, if any. Default: `undefined`.
+  - `checkMigrations` *[Boolean]*: Whether `multiDb.connect()` refuses the shared connection when the default database has not had the migrations in the `migrations` folder, with an error that names them, so that an app does not serve from a database behind its code. The migrations that have changed or that are unknown are warned about. `db.checkMigrations()` runs the same check on a connection of your own. Default: `false`.
 
 ### Optional params
 
@@ -52,7 +53,7 @@ loggerConfig: {
   - A query that already uses `$1` style placeholders is left untouched, so you can write native PostgreSQL queries without turning this off.
   - The jsonb `?` operator on its own cannot be told apart from a placeholder, so a query that uses it needs `disableQuestionMarkParamsForPostgres` set in its query object.
 
-- `throwOnError` *[Boolean]*: Throw when a query fails, which is what every database driver underneath does, and what code written against one expects. A failed query is not logged then, since the code that catches it decides what to do with it. A query against a database whose driver is not installed or that never connected, and a query argument that is not a query, throw too. Set it to `false` to have a failed query logged and resolve to `{ error }` instead, which code then has to check for, or it carries on as though the query had worked, such as telling someone that what failed to save was saved. Default: `true`. It has no effect on the CLI scripts or `multiDb.setup()`, which always stop at the first failure.
+- `throwOnError` *[Boolean]*: Throw when a query fails, which is what every database driver underneath does, and what code written against one expects. A failed query is not logged then, since the code that catches it decides what to do with it. A query against a database whose driver is not installed or that never connected, and a query argument that is not a query, throw too. Set it to `false` to have a failed query logged and resolve to `{ error }` instead, which code then has to check for, or it continues as though the query had worked, such as telling someone that what failed to save was saved. Default: `true`. It has no effect on the CLI scripts or `multiDb.setup()`, which always stop at the first failure.
 
 - `mergeConfig` *[Boolean]*: Merge config values passed via constructor or environment variable with any `.multi-db-config.json` or `.multi-db-driver-config.json` file detected in your app's directory structure. A param you supply replaces the whole param of the same name in the file, so supplying a `postgres` object replaces all of the file's `postgres` object. Default: `true`.
 
@@ -203,6 +204,8 @@ This is the structure of the `db` object that Multi-DB Driver returns:
 - `db.migrate({ log })` *[Function]*: Runs each of your [migrations](./USAGE.md#migrations) that the database has not had yet, and resolves to a list of the ones it ran. To handle what it logs yourself, supply a `log` function, which is called with each line.
 
 - `db.migrationStatus()` *[Function]*: Says which of your migrations the database has had. See [migrations](./USAGE.md#migrations) for what it resolves to.
+
+- `db.checkMigrations()` *[Function]*: Throws when the database has not had the migrations in the `migrations` folder, naming the missing ones, and warns about the ones that have changed or that are unknown. `multiDb.connect()` runs it when the config's `checkMigrations` is on. See [migrations](./USAGE.md#migrations).
 
 - `db.testConnection()` *[Function]*: Runs `select 1` against the default database and logs whether it worked. Returns the result, or `undefined` if it failed.
 

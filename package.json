@@ -1,7 +1,7 @@
 {
   "name": "multi-db-driver",
   "description": "🐙 A thin abstraction around selected Node.js database drivers to normalize their APIs to one simplified common API.",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
