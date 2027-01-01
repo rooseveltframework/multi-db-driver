@@ -1,3 +1,8 @@
+## 2.2.1
+
+- Added `checkMigrations`, which makes `multiDb.connect()` refuse the shared connection when the default database has not had the migrations in the `migrations` folder, with an error that names them, so that an app does not serve from a database behind its code. The migrations that have changed or that are unknown are warned about. `db.checkMigrations()` runs the same check on a connection of your own. See [migrations](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#migrations).
+- Updated dependencies.
+
 ## 2.2.0
 
 - Added migrations: numbered scripts that each change a database once. Set the new `migrations` param to the folder they are in, then run the ones a database has not had yet with `db.migrate()`, `setup.migrate()`, or `cli.js --migrate`, and check which it has had with `db.migrationStatus()`, `setup.migrationStatus()`, or `cli.js --migration-status`. `cli.js --create` runs them too. See [migrations](https://rooseveltframework.org/docs/multi-db-driver/latest/usage/#migrations).

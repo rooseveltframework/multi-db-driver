@@ -26,7 +26,7 @@ Multi-DB Driver will look for that file in up to 3 directories: the one your app
 
 If you want to set a location for the config file manually, then set the `MULTI_DB_DRIVER_CONFIG_LOCATION` environment variable to the absolute path on your filesystem to where your config is.
 
-If a config file cannot be loaded, such as because it is not valid JSON, your app logs an error and carries on without it. The CLI scripts and `multiDb.setup()` stop instead.
+If a config file cannot be loaded, such as because it is not valid JSON, your app logs an error and continues without it. The CLI scripts and `multiDb.setup()` stop instead.
 
 It is recommended that you add `.multi-db-config.json` and/or `.multi-db-driver-config.json` to your .gitignore as well because they will typically contain database credentials.
 
@@ -241,10 +241,17 @@ PGlite and SQLite databases are files, with no users, so the user steps do nothi
 
 Once a database has data in it that you want to keep, you cannot create it again each time its schema changes. Instead, write each change as a migration, which is a script that runs once on every copy of your database, such as the one on your computer and the one in production.
 
-To start, make a folder for them and set it as `migrations` in your config, next to `config`:
+To opt in, name the folder in the engine's section of your config, with `checkMigrations` if your app should refuse to start against a database that has not had them:
 
-```json
-"migrations": "db/migrations"
+```javascript
+{
+  default: 'postgres',
+  postgres: {
+    config: { host: 'localhost', user: 'app', password: 'secret', database: 'app' },
+    migrations: 'db/migrations',
+    checkMigrations: true
+  }
+}
 ```
 
 Each migration is a file in that folder whose name starts with a number, since they run in the order of their numbers. For example, `db/migrations/1-add-nicknames.js`:
@@ -265,12 +272,7 @@ module.exports = {
 
 To run the ones that your database has not had yet, either run `cli.js --migrate` or call `db.migrate()`, such as when your app starts. The first one that fails stops the rest and throws.
 
-To have your app refuse to start when you forgot to run them instead:
-
-```javascript
-const { pending } = await db.migrationStatus()
-if (pending.length) throw new Error(`The database has not had these migrations yet: ${pending.map(({ id }) => id).join(', ')}`)
-```
+With `checkMigrations` on, `multiDb.connect()` refuses to make the shared connection until the database has had them: it throws, naming the missing migrations, and closes the connection again, so your app does not serve from a database behind its code. `db.checkMigrations()` runs the same check on a connection of your own. Both warn about the migrations that have changed or that are unknown.
 
 `db.migrationStatus()` resolves to an object with these lists. Everything in them has an `id`, which is its file name without the extension, and an `appliedAt`, which is the date it ran, or `null`:
 

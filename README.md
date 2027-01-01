@@ -22,9 +22,24 @@ There will of course be unavoidable syntax differences for advanced queries. So 
 
 Multi-DB Driver also normalizes the top level query result object structure to one format as well so the way you get the result rows is the same across all database drivers.
 
+### Migrations that keep every copy of your database up to date
+
+As your app evolves, so does its schema, and every copy of your database, such as the one on your computer and the one in production, has to receive each change exactly once, in order. Name a folder of migrations in your config, and each file in it becomes a small script that runs once on each database, in the order of its numbers, in a transaction, with what it did recorded, so no copy is silently missed and nothing runs twice. Your app can also refuse to serve from a database that has not had them yet, so a deploy that forgot to migrate fails loudly instead of breaking quietly:
+
+```javascript
+{
+  postgres: {
+    migrations: 'db/migrations',
+    checkMigrations: true
+  }
+}
+```
+
+See [migrations](./USAGE.md#migrations) to opt in and write your first one.
+
 ### Reduce boilerplate, even if you only want to support one database
 
-This module also makes life easier for you when you're using only one database too by automating the database connection procedure, pooling procedure, sharing one connection between all of your app's files, running each change to your schema once on every copy of your database, and providing a set of command line scripts to automate common setup and teardown tasks.
+This module also makes life easier for you when you're using only one database too by automating the database connection procedure, pooling procedure, sharing one connection between all of your app's files, and providing a set of command line scripts to automate common setup and teardown tasks.
 
 ### Automatic common credential guessing to ease development
 

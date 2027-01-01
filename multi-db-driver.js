@@ -110,7 +110,7 @@ async function multiDb (params) {
     return Array.isArray(params) && params.length > 0 && !/^\s*select/i.test(sql) && params.every(param => Array.isArray(param) || (param != null && Object.getPrototypeOf(param) === Object.prototype))
   }
 
-  // takes a connection out of a pool, which has to be released afterwards
+  // takes a connection out of a pool, which has to be released afterward
   const checkOut = pool => pool.getConnection ? pool.getConnection() : pool.connect()
 
   // checks that a pool can connect, and closes it if it cannot
@@ -271,6 +271,17 @@ async function multiDb (params) {
     transact: work => transact(defaultDb, connection, tx => work(queryOn(tx)), defaultDb === 'sqlite' ? 'BEGIN IMMEDIATE' : undefined) // sqlite waits for another process to finish its own when this starts, rather than failing when it first writes
   })))
 
+  // refuses to let the app run against a database that has not had the migrations it needs, by throwing an error that names them, and warns about the migrations that have changed or that it does not know about. connect runs it when the config's checkMigrations is on, so an app can refuse to start instead of serving from a database behind its code
+  db.checkMigrations = () => attempt(defaultDb, 'migration', async () => {
+    if (!config[defaultDb].migrations) throw new Error('there is nothing for checkMigrations to check, because the config does not say which folder the migrations are in. Set migrations to the folder of your migrations, or do not ask for the check.')
+    const { pending, changed, unknown } = await migrations.status(queryOn(connections[defaultDb]), config[defaultDb].migrations)
+    if (pending.length) {
+      throw new Error(`The database is missing ${pending.length} migration${pending.length === 1 ? '' : 's'} this version of the app needs: ${pending.map(({ id }) => id).join(', ')}. Back it up if it has data you want to keep, then run the migrations with db.migrate() or cli.js --migrate.`)
+    }
+    for (const { id } of changed) logger.warn(engines[defaultDb].emoji, `Migration ${id} has changed since it was run on this database.`)
+    for (const { id } of unknown) logger.warn(engines[defaultDb].emoji, `This database has had migration ${id}, which this version of the app does not know about, so it may be running an older version of the app than the database expects.`)
+  })
+
   db.testConnection = async () => {
     logger.log('🔌', `Testing ${defaultDb} connection...`)
     const result = await db.query('select 1').catch(error => ({ error }))
@@ -355,7 +366,16 @@ multiDb.connect = async params => {
       await endConnection()
     }
     const { error } = await db.query('select 1').catch(error => ({ error }))
-    if (!error) return db
+    if (!error) {
+      // an app that asks for the check refuses to serve from a database that has not had its migrations
+      if (db.config[db.config.default].checkMigrations) {
+        await db.checkMigrations().catch(async failure => {
+          await db.endConnection() // the refusal leaves no shared connection behind
+          throw failure
+        })
+      }
+      return db
+    }
     await db.endConnection() // the config's other databases may have connected
     throw error
   })

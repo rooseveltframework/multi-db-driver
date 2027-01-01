@@ -20,6 +20,10 @@ process.env.MULTI_DB_DRIVER_CONFIG_FILE_SEARCH_ATTEMPTS = 1
 delete process.env.MULTI_DB_DRIVER_CONFIG_LOCATION
 delete process.env.NODE_ENV
 
+// the logs and the output of the subprocesses they spawn are compared as plain text, so color is turned off for them: the test runner exports FORCE_COLOR when the terminal running the tests is a color one, node colors its console with it, and roosevelt-logger colors what it writes to a terminal
+delete process.env.FORCE_COLOR
+process.env.NO_COLOR = '1'
+
 const inScratch = name => path.join(scratch, name)
 const createTable = 'create table test_table (name varchar(64) primary key, description text)'
 const insert = 'insert into test_table (name, description) values (?, ?)'
@@ -598,6 +602,62 @@ for (const [engine, { label, isServer, isAvailable, dumpCommand, canDump }] of O
         assert.deepEqual(lines, ['Warning: 2-two has changed since it ran on this database, and will not run again.'])
         assert.deepEqual(await steps(db), [2, 3])
       })
+    })
+
+    it('should refuse a database that has not had its migrations, and warn about the ones that have changed or that it does not know', async t => {
+      const warnings = recordErrors(t)
+      const migrating = withMigrations('gate', { '1-create-steps.js': createSteps, '2-two.js': addStep(2), '3-three.js': addStep(3) }, { loggerConfig: { log: false, warn: true, error: false } })
+      await withDb(migrating, async db => {
+        await assert.rejects(db.checkMigrations(), /The database is missing 3 migrations this version of the app needs: 1-create-steps, 2-two, 3-three/)
+        assert.deepEqual(warnings, [])
+        await db.migrate()
+        await db.checkMigrations() // it passes once the database has had them
+        write(`${engine}-gate/2-two.js`, addStep(20))
+        fs.rmSync(inScratch(`${engine}-gate/3-three.js`))
+        await db.checkMigrations()
+        const lines = warnings.join('')
+        assert.match(lines, /2-two has changed since it was run on this database/)
+        assert.match(lines, /3-three, which this version of the app does not know about/)
+      })
+    })
+
+    it('should say so when the config asks for the check but has no migrations folder', async () => {
+      await withDb(config, async db => {
+        await assert.rejects(db.checkMigrations(), /nothing for checkMigrations to check, because the config does not say which folder the migrations are in/)
+      })
+      try {
+        await assert.rejects(multiDb.connect({ ...config, [engine]: { ...config[engine], checkMigrations: true } }), /nothing for checkMigrations to check/)
+      } finally {
+        await multiDb.endConnection().catch(() => {})
+      }
+    })
+
+    it('should refuse the shared connection when the config checks the migrations, and leave none behind when it refuses', async () => {
+      const migrating = withMigrations('gate-shared', { '1-create-steps.js': createSteps, '2-two.js': addStep(2) })
+      migrating[engine].checkMigrations = true
+      try {
+        await assert.rejects(multiDb.connect(migrating), /The database is missing 2 migrations/)
+        migrating[engine].checkMigrations = false
+        const db = await multiDb.connect(migrating) // the refusal left no shared connection behind
+        assert.deepEqual(ids(await db.migrate()), ['1-create-steps', '2-two'])
+        await db.endConnection()
+        migrating[engine].checkMigrations = true
+        const checked = await multiDb.connect(migrating) // and it passes once the database has had them
+        await checked.endConnection()
+      } finally {
+        await multiDb.endConnection().catch(() => {})
+      }
+    })
+
+    it('should not check the migrations when setting up a database, which runs them on purpose', async () => {
+      const migrating = withMigrations('gate-setup', { '1-create-steps.js': createSteps })
+      migrating[engine].checkMigrations = true
+      const migratingSetup = await multiDb.setup(migrating)
+      try {
+        assert.deepEqual(ids(await migratingSetup.migrate()), ['1-create-steps'])
+      } finally {
+        await migratingSetup.close()
+      }
     })
 
     it('should stop at a migration that fails, and roll it back if the database can', async () => {
